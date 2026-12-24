@@ -118,8 +118,21 @@ impl Ui {
         let bounds = |b: Box2| b.map(|v| v * scale);
         p.fill(tiny_skia::Color::BLACK);
         let art = &mut self.art;
-        art.sprite(p, "partypanel", 2, 0, bounds([0, 0, 77, 39]), 1.);
         art.sprite(p, "partypanel", 2, 0, bounds([0, 39, 77, 89]), 1.);
+        // stbustup entry 1 sits at (-4,32) in slot zero. The panel itself
+        // begins at (3,2). The header is drawn afterwards to cover the hair.
+        art.battle_portrait(
+            p,
+            h.species,
+            bounds([-7, 30, 91, 145]),
+            h.tint(self.conditions.visible),
+        );
+        // Clear the header so no portrait pixels show through the gauges.
+        let header = (39 * scale * p.width() as i32 * 4) as usize;
+        for px in p.data_mut()[..header].chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 0, 0, 255]);
+        }
+        art.sprite(p, "partypanel", 2, 0, bounds([0, 0, 77, 39]), 1.);
         art.sprite(p, "battlelow", 0, 1, bounds([0, 0, 77, 39]), 0.91);
         art.sprite(p, "battlelow", 0, 6, bounds([2, 14, 12, 7]), 1.);
         art.sprite(p, "battlelow", 0, 7, bounds([2, 27, 12, 7]), 1.);
@@ -144,14 +157,6 @@ impl Ui {
                 );
             }
         }
-        // stbustup entry 1 sits at (-4,32) in slot zero. The panel itself
-        // begins at (3,2). Keep the hair crossing the lower edge of the MP bar.
-        art.battle_portrait(
-            p,
-            h.species,
-            bounds([-7, 30, 91, 145]),
-            h.tint(self.conditions.visible),
-        );
         let smirk = self.feedback.visible.smirks[slot];
         if smirk.word.alpha == 0. {
             art.sprite(p, "battlelow", 0, 5, bounds([0, 116, 37, 11]), 1.);

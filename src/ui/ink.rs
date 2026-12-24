@@ -80,11 +80,24 @@ struct Face {
     glyphs: HashMap<char, Glyph>,
 }
 struct Glyph {
-    left: i32,
-    advance: i32,
+    left: f32,
+    advance: f32,
     width: i32,
     mask: Vec<u8>,
     scale: i32,
+}
+/// Space between neighbouring letters, in font pixels. Raise it to loosen text.
+const LETTER_GAP: f32 = 1.2;
+
+/// Where a glyph's ink starts and ends, in font pixels. Faint edge columns
+/// count as partial pixels.
+fn ink_edges(mask: &[u8], pitch: usize, scale: i32) -> Option<(f32, f32)> {
+    let cover = |x: usize| mask.iter().skip(x).step_by(pitch).copied().max().unwrap_or(0);
+    let first = (0..pitch).find(|&x| cover(x) > 0)?;
+    let last = (0..pitch).rfind(|&x| cover(x) > 0)?;
+    let start = (first + 1) as f32 - f32::from(cover(first)) / 255.0;
+    let end = last as f32 + f32::from(cover(last)) / 255.0;
+    Some((start / scale as f32, end / scale as f32))
 }
 fn alpha(img: &Pixmap, x: usize, y: usize, w: usize, h: usize, s: usize) -> Vec<u8> {
     let mut mask = Vec::with_capacity(w * h * s * s);
@@ -180,9 +193,20 @@ impl Face {
                 }
                 (mask, 1)
             };
+            // Rodin's whole-pixel widths look uneven when enlarged, so space
+            // Latin letters by their visible ink instead.
+            let ink = if c.is_ascii_alphabetic() {
+                ink_edges(&mask, g * scale as usize, scale)
+            } else {
+                None
+            };
+            let (left, advance) = match ink {
+                Some((start, end)) => (LETTER_GAP / 2.0 - start, end - start + LETTER_GAP),
+                None => (f32::from(left), f32::from(advance)),
+            };
             face.glyphs.entry(c).or_insert(Glyph {
-                left: i32::from(left),
-                advance: i32::from(advance),
+                left,
+                advance,
                 width: g as i32,
                 mask,
                 scale,
@@ -253,8 +277,8 @@ impl Face {
             face.glyphs.insert(
                 c,
                 Glyph {
-                    left: 0,
-                    advance: w as i32,
+                    left: 0.0,
+                    advance: w as f32,
                     width: w as i32,
                     mask,
                     scale: sheet.scale as i32,
@@ -263,28 +287,28 @@ impl Face {
         }
         Some(face)
     }
-    fn span(&self, s: &str) -> Option<i32> {
+    fn span(&self, s: &str) -> Option<f32> {
         s.chars()
-            .try_fold(0i32, |n, c| n.checked_add(self.glyphs.get(&c)?.advance))
+            .try_fold(0.0, |n, c| Some(n + self.glyphs.get(&c)?.advance))
     }
     fn paint(&self, dst: &mut Pixmap, [x, y, w, h]: Box2, color: u32, s: &str, align: f32) -> bool {
         let Some(width) = self.span(s) else {
             return false;
         };
-        if w <= 0 || h <= 0 || width == 0 || self.h == 0 {
+        if w <= 0 || h <= 0 || width <= 0.0 || self.h == 0 {
             return true;
         }
-        let scale = (h as f32 / self.h as f32).min(w as f32 / width as f32);
+        let scale = (h as f32 / self.h as f32).min(w as f32 / width);
         let stride = dst.width() as i32;
         let bottom = (y + h).min(dst.height() as i32);
         let pixels = dst.data_mut();
         let [_, r, g, b] = color.to_be_bytes();
-        let mut cursor = x as f32 + (w as f32 - width as f32 * scale) * align.clamp(0., 1.);
+        let mut cursor = x as f32 + (w as f32 - width * scale) * align.clamp(0., 1.);
         let top = y as f32 + (h as f32 - self.h as f32 * scale) * 0.5;
         for c in s.chars() {
             let gl = &self.glyphs[&c];
-            let l = cursor + gl.left as f32 * scale;
-            cursor += gl.advance as f32 * scale;
+            let l = cursor + gl.left * scale;
+            cursor += gl.advance * scale;
             if gl.width == 0 {
                 continue;
             }
@@ -299,14 +323,22 @@ impl Face {
             }
             let sample_scale = scale / gl.scale as f32;
             let pitch = gl.width * gl.scale;
+            let rows = self.h * gl.scale;
+            let texel = |u: i32, v: i32| {
+                let (u, v) = (u.clamp(0, pitch - 1), v.clamp(0, rows - 1));
+                f32::from(gl.mask[(v * pitch + u) as usize])
+            };
             for dy in y0..y1 {
-                let v = (((dy as f32 + 0.5 - top) / sample_scale) as i32)
-                    .clamp(0, self.h * gl.scale - 1);
-                let row = &gl.mask[(v * pitch) as usize..];
+                // Blend the four nearest texels to smooth uneven strokes.
+                let v = (dy as f32 + 0.5 - top) / sample_scale - 0.5;
+                let (iv, fv) = (v.floor() as i32, v - v.floor());
                 let off = ((dy * stride + x0) * 4) as usize;
                 for (dx, p) in (x0..x1).zip(pixels[off..].chunks_exact_mut(4)) {
-                    let u = (((dx as f32 + 0.5 - l) / sample_scale) as i32).clamp(0, pitch - 1);
-                    let a = u16::from(row[u as usize]);
+                    let u = (dx as f32 + 0.5 - l) / sample_scale - 0.5;
+                    let (iu, fu) = (u.floor() as i32, u - u.floor());
+                    let upper = texel(iu, iv) * (1.0 - fu) + texel(iu + 1, iv) * fu;
+                    let lower = texel(iu, iv + 1) * (1.0 - fu) + texel(iu + 1, iv + 1) * fu;
+                    let a = (upper * (1.0 - fv) + lower * fv).round() as u16;
                     if a == 0 {
                         continue;
                     }
@@ -346,6 +378,7 @@ impl Ui {
 
 impl Fonts {
     pub(super) fn text_width(&self, s: &str, height: i32) -> Option<i32> {
-        (self.text.span(s)? * height).checked_div(self.text.h)
+        let width = self.text.span(s)?;
+        (self.text.h > 0).then(|| (width * height as f32 / self.text.h as f32).ceil() as i32)
     }
 }

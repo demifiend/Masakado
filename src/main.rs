@@ -482,7 +482,7 @@ fn play_session(
             };
             if !rendered {
                 let picture = if peek {
-                    s.read_screen_scaled(Screen::Bottom)
+                    s.upright_screen(Screen::Bottom, false).unwrap_or_else(|| s.read_screen_scaled(Screen::Bottom))
                 } else {
                     s.upright_screen(Screen::Top, s.shows_between())
                         .or_else(|| s.upright_screen(Screen::Top, false))
